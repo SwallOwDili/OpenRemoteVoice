@@ -1,0 +1,6 @@
+.build/
+build/
+.signing/
+.DS_Store
+# 设计稿和模型比稿过程文件（含本机路径和大图），不进仓库
+design/

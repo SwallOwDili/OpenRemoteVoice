@@ -1,0 +1,132 @@
+name: Build release
+
+# 在 GitHub 上发布 Release（标签如 v0.2.0）后自动编译 universal 版本，签名、打包，
+# 上传 OpenRemoteVoice-<版本>-macos-universal.zip 和同名 .sha256。应用内更新只认这两个文件。
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, for example v0.2.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      OPENREMOTE_ARCH: universal
+      OPENREMOTE_PACKAGE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate version and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENREMOTE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/version.py)"
+          {
+            echo "OPENREMOTE_VERSION=$VERSION"
+            echo "ASSET_NAME=OpenRemoteVoice-$VERSION-macos-universal"
+          } >> "$GITHUB_ENV"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | @json" > "$RUNNER_TEMP/releases.jsonl"
+          python3 - "$RUNNER_TEMP/releases.jsonl" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1]) as stream:
+              release = next((item for line in stream if (item := json.loads(line))['tag_name'] == os.environ['RELEASE_TAG']), None)
+          if release is None:
+              sys.exit('Create the release or draft before starting the build.')
+          if release.get('immutable', False):
+              sys.exit('Release is immutable. Upload assets to a draft release using workflow_dispatch before publishing.')
+          PY
+
+      # 必须和用户手上的版本用同一张证书签名，否则应用内更新会拒绝安装，系统授权也会失效。没有证书就失败，不退回临时签名。
+      - name: Import signing certificate
+        env:
+          OPENREMOTE_SIGNING_P12_B64: ${{ secrets.OPENREMOTE_SIGNING_P12_B64 }}
+          OPENREMOTE_SIGNING_P12_PASSWORD: ${{ secrets.OPENREMOTE_SIGNING_P12_PASSWORD }}
+          OPENREMOTE_SIGNING_IDENTITY: ${{ secrets.OPENREMOTE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          for name in OPENREMOTE_SIGNING_P12_B64 OPENREMOTE_SIGNING_P12_PASSWORD OPENREMOTE_SIGNING_IDENTITY; do
+            [ -n "${!name}" ] || { echo "::error::Missing secret $name; refusing to publish an ad-hoc signed build."; exit 1; }
+          done
+          keychain="$RUNNER_TEMP/openremote-signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$OPENREMOTE_SIGNING_P12_B64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$OPENREMOTE_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          existing="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing
+          security find-identity -p codesigning "$keychain" | grep -F "$OPENREMOTE_SIGNING_IDENTITY"
+          echo "OPENREMOTE_SIGNING_IDENTITY=$OPENREMOTE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "OPENREMOTE_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Build universal application
+        run: ./build.sh
+
+      - name: Verify embedded version and architecture
+        run: |
+          python3 - <<'PY'
+          import os, plistlib
+          with open('build/OpenRemoteVoice.app/Contents/Info.plist', 'rb') as stream:
+              info = plistlib.load(stream)
+          assert info['OpenRemoteVoiceReleaseVersion'] == os.environ['OPENREMOTE_VERSION']
+          assert info['CFBundleShortVersionString'] == os.environ['OPENREMOTE_VERSION'].split('-')[0]
+          assert info['CFBundleVersion'] == os.environ['GITHUB_RUN_NUMBER']
+          PY
+          lipo build/OpenRemoteVoice.app/Contents/MacOS/OpenRemote -verify_arch arm64 x86_64
+          codesign --verify --deep --strict build/OpenRemoteVoice.app
+          requirement="$(codesign -dr - build/OpenRemoteVoice.app 2>&1)"
+          echo "$requirement"
+          grep -q 'certificate leaf = H"' <<< "$requirement" || { echo "::error::Signature requirement is not certificate based; permissions would reset on update."; exit 1; }
+          if grep -q 'cdhash' <<< "$requirement"; then echo "::error::Ad-hoc signature detected."; exit 1; fi
+
+      - name: Package and checksum
+        run: |
+          mkdir -p build/release
+          ditto -c -k --sequesterRsrc --keepParent build/OpenRemoteVoice.app "build/release/$ASSET_NAME.zip"
+          (cd build/release && shasum -a 256 "$ASSET_NAME.zip" > "$ASSET_NAME.sha256")
+
+      - name: Keep workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: build/release/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" "build/release/$ASSET_NAME.zip" "build/release/$ASSET_NAME.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          if [ -n "${OPENREMOTE_SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$OPENREMOTE_SIGNING_KEYCHAIN" || true; fi
+          rm -f "$RUNNER_TEMP/signing.p12"
